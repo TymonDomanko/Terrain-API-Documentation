@@ -29,7 +29,7 @@ Profile {
 }
 ```
 
-Roles seen: member `achievement-write`, `member`; unit `unit-member`, `unit-write`, `unit-council` (on 1 of 4); group `group-leader` (on all 4). All 4 profiles share one member id and one group id.
+Roles seen (a later check also showed an assumed profile in this list for a while, with member roles `achievement-write-on-behalf` and `member-on-behalf`): member `achievement-write`, `member`; unit `unit-member`, `unit-write`, `unit-council` (on 1 of 4); group `group-leader` (on all 4). All 4 profiles share one member id and one group id.
 
 Consequences: the leader test in `isYouthMember` (`group-leader`, `support-leader-group-*`, `unit-council`) reads these fields correctly. `support-leader-group-*` and the `branch` object are untested against live data (this account has neither).
 
@@ -181,6 +181,16 @@ No `latest_submission` on these in-progress entries, so the field can't be assum
 - `GET templates…/sia/scout/overview/latest.json` and `/sia/scout/plan/latest.json` → `{ template, version, document }`
 
 Pattern: `/{type}/{section}/{overview|plan|review/{stage}}/latest.json`.
+
+### Template paths for a record, form shape and answers (reported 2026-11-21 from another client's live use and the web client's code)
+
+A record's template is fetched by its own `template` and `version`: SIA uses `{template}/{version}.json` (for example `sia/scout/plan/2.json`); OAS uses `{template}/latest.json` (for example `oas/camping/5/latest.json`). The "view submission details" screen reads `GET /members/{m}/achievements/{a}?type=…`, that template, and `GET …/achievements/{a}/submissions` (history; its entries were not decoded).
+
+- **Form shape:** `document[]` is a list of sections `{ title, input_groups[ { title, inputs[ { id, type, label, selections | tabs[].selections } ] } ] }`.
+- **Input types seen:** `text_input, verifiable_checkbox, checkbox, file_uploader, markdown_text, text_end_link, single_tab_selector, multi_tab_selector, radio, date_range, risk_assessment`.
+- **Answers are keyed by input id.** Selectors hold option ids; multi-selectors hold arrays.
+- **A signed-off `verifiable_checkbox`** has companions `<id>: true`, `<id>_verifierName` (several names are comma-joined), `<id>_verifierContact` (an email or `"N/A"`), `<id>_verifiedDate` (a `dd/MM/yyyy` string), `<id>_verifierType`, and sometimes `<id>_eventId`.
+- **A `file_uploader` answer** is an array of upload ids. The files (`id, filename, bucket, key, url, uploaded_on`) are in the record's top-level `uploads[]`.
 
 ## Still not observed
 
@@ -435,7 +445,7 @@ Path pattern `/{type}/{section}/{doc}/latest.json`; sections `joey, cub, scout, 
 1. **Per-member loops are not required.** Unit-level `achievements?type=…` returns every member's records for a unit, and the unit metrics call gives per-member summaries. Neither needs an assumed profile. An assume, read, revoke loop per member is unnecessary for these reads. (Assuming was still needed for logbooks, which are per member.)
 2. **Paging does not exist on the achievements host and is rejected by the members host.** For a group-wide member list, `/events/{id}/invitees` returns all 433; check whether the unit endpoints are sufficient instead.
 3. **A 403 means "no permission for that unit"** (submissions, support-leader calls). Treat as empty.
-4. **Do not rely on the `?type=` list** being complete beyond the ten verified values; unknown values return 400 with a readable error.
+4. **Do not rely on the `?type=` list** being complete beyond the ten verified values; unknown values return 400 with a readable error. These ten are **read** values. The create and import routes accept a narrower set (`additional_award` is a valid read type but is rejected by the draft create route and by the baseline importer).
 5. **Large unit responses.** Plan for MB-sized responses, and for the no-`type` call to fail on large units.
 
 ## Not callable or not tried
@@ -587,8 +597,9 @@ A member writing, saving and submitting their own achievement.
 `POST achievements /members/{memberId}/achievements` · tested and reverted · easy to undo
 
 - **Used for:** A member (or a leader assisting them) starts filling in an OAS stage, special interest area, reflection or similar.
-- **Request body:** `achievement_type`: one of the ten types, for example `personal_reflection`; `template`: the template path from the templates host, for example `personal-reflection/scout/plan`; `version`: number, from the same template document (1 here); `section`: the member's section, for example `scout`; `answers`: object; `{}` was accepted; `uploads`: array of `{ bucket, filename, key, uploaded_on }`; `[]` was sent
+- **Request body:** `achievement_type`: one of the types this route accepts (**not** all ten read types: `additional_award` is rejected, see below), for example `personal_reflection`; `template`: the template path from the templates host, for example `personal-reflection/scout/plan`; `version`: number, from the same template document (1 here); `section`: the member's section, for example `scout`; `answers`: object; `{}` was accepted; `uploads`: array of `{ bucket, filename, key, uploaded_on }`; `[]` was sent
 - **Response:** **200** with the new record: `{ id, member_id, template, version, section, type, status, status_updated, last_updated }`, with `status: "draft_review"`.
+- **Rejection tested (2026-11-22, reported, user-approved; nothing was written):** `{ "achievement_type": "additional_award" }` returned **400** with a readable `oneof` error on `achievement_type`: definition 0 `unallowed value additional_award`; definition 1 the same plus `field 'achievement_meta.stage' is required` (and stream and branch, so definition 1 is the OAS shape); and `answers`, `section`, `template`, `version` all `required field`. So `additional_award` is **not** an allowed `achievement_type` here, even though it is a valid `?type=` on reads. The ten read values are not the create values.
 - **What it does:** Creates a draft that shows in the member's achievements list. Nothing is submitted for approval. Tested on a personal reflection draft on a leader's own record and then deleted; the achievements list returned to the same records.
 - **Re-read with:** `GET /members/{memberId}/achievements?type=…`
 - **Who can use it:** The member, or a leader assuming their profile.
@@ -644,13 +655,16 @@ Approving, sending back and archiving submissions.
 
 #### Approve or send back a submission
 
-`POST achievements /submissions/{submissionId}/assessments` · code only · hard to undo
+`POST achievements /submissions/{submissionId}/assessments` · partly verified (one review approval, 2026-11-21) · hard to undo
 
 - **Used for:** The Approve and "Request improvement" buttons on the Approvals page.
 - **Request body:** `outcome`: `approved` or `rejected` (the page labels rejection "Improvement requested"). Finalised history also contains `awarded`, used for award submissions.; `comment`: string, optional note for the member
 - **Response:** **204**, empty body.
 - **What it does:** Finalises the submission with that outcome and records who did it and when (`actioned_by`). An approval can lead to an award; a rejection returns the work to the member.
 - **Re-read with:** `GET /units/{unitId}/submissions?status=pending\|finalised`
+- **Live result (reported 2026-11-21):** `{ outcome: "approved", comment: "" }` on a **review** submission succeeded, but the submission **stayed on the pending list** with the approving leader added to `actioned_by`. So a review needs a **second approver** before it finalises. The status code was not stated.
+- **Two bodies, read from the web client's code (reported 2026-11-21, not live-tested):** for review and approval submissions, `{ outcome: "approved" | "rejected", comment }`; `comment` is optional and the UI limits it to 500 characters. For award submissions, `{ outcome: "awarded", date_awarded: "yyyy-MM-dd" }`; the UI uses a date picker with no future dates. All expect 204. `actioned_by[].comment` exists on finalised entries.
+- **When the web client offers the buttons:** Approve and Improve only on non-award submissions, Award only on award submissions. Approve, Improve and Award are disabled when the signed-in leader already appears in `submission.actioned_by`, or when the submission's member is that leader.
 - **Who can use it:** Inferred from the reads: a leader with the approval role for that unit (only the Scout unit returned submissions here; the other units returned 403).
 
 #### Archive an item
@@ -660,7 +674,8 @@ Approving, sending back and archiving submissions.
 - **Used for:** "Archive" on a record that reports `can_archive`.
 - **Request body:** none
 - **Response:** **204**, empty body.
-- **What it does:** Archives the record and takes the submission out of the queue.
+- **What it does:** Archives the record and takes the submission out of the queue. The web client's dialog says it removes the item from the member's view and the approvals view but keeps a copy.
+- **When the web client offers it (read from its code, not live-tested):** only when the achievement read has `can_archive` and the submission entry has `unit_permissions.write`.
 - **Re-read with:** `GET /units/{unitId}/submissions?status=pending`
 - **Who can use it:** Inferred as above: a leader with the approval role.
 
@@ -697,7 +712,7 @@ Awarding, importing, skipping and bulk edits made by a leader.
 
 - **Used for:** Creating a milestone stage for a member who does not have one.
 - **Request body:** `section`: string; `stage`: number
-- **Response:** **200** expected.
+- **Response:** **200** expected. An empty body `{}` returned **400** `{ errors: { section: ["required field"], stage: ["required field"] } }` (reported 2026-11-22; milestone only).
 - **What it does:** Adds a milestone record for that stage.
 - **Re-read with:** `GET /members/{memberId}/achievements?type=milestone`
 - **Who can use it:** Leaders; the client offers it on the unit's pages.
@@ -756,6 +771,12 @@ Awarding, importing, skipping and bulk edits made by a leader.
 - **What it does:** Writes the member's baseline and then finalises it. Meant to be a once-off.
 - **Re-read with:** `GET /members/{memberId}/achievements`
 - **Who can use it:** Leaders; the client offers it on the unit's pages.
+- **Tested rejection (2026-11-22, reported, user-approved test; nothing was written):** an item `{ "type": "additional_award", "section": "scout", "date_awarded": "2026-11-22", "additional_award": { "additional_award_id": "walkabout_10" } }` sent as `{ "items": [ … ] }` returned **400** with a readable body (CORS headers were present). The body is a `oneof` validation error: `{ errors: { items: [ { "0": [ "none or more than one rule validate", { "oneof definition 0": [ { type: [ "none or more than one rule validate", { "oneof definition 0": ["unallowed value additional_award"], "oneof definition 1": ["unallowed value additional_award", "field 'course_reflection' is required"], "oneof definition 2": [… "field 'special_interest_area' is required"], "oneof definition 3": [… "field 'outdoor_adventure_skill' is required"], "oneof definition 4": [… "field 'milestone' is required"] } ] } ], "oneof definition 1": [ { milestone: ["required field"], type: ["unallowed value additional_award"] } ] } ] } ] } }`. A re-read afterwards showed the member's additional awards unchanged (7 before and after, 85 in the unit).
+- **Routes tried that do not exist (reported 2026-11-22, user-approved; nothing written):** `PUT /units/{u}/members/{m}/import-achievements/additional-award(s)`, `POST /members/{m}/additional-award(s)`, `POST /units/{u}/additional-awards`, `PUT /units/{u}/bulk-award-additional-awards`, `PUT /units/{u}/achievements/additional-awards`. Each gave no readable response (browser "Failed to fetch", no CORS headers), consistent with a missing route. **Existing routes do return readable 400 bodies with CORS headers** (this one, and the draft create route), so a readable error in a browser means the route exists and an unreadable one suggests it does not. This replaces the narrower note on the event create card, where the events host's rejection also came back unreadable.
+- A leader's own `GET /members/{ownId}/achievements?type=additional_award` returned 200 `{ results: [] }`, and their own `logbook-metrics` was readable without assuming a profile.
+- **The importer is baseline-only and closes after finalising (reported 2026-11-22, user-approved test; nothing was written):** a **valid** item `{ "items": [ { "type": "intro_scouting", "section": "scout", "date_awarded": "2026-11-22" } ] }` sent for a leader's own member id returned **400** `{ "message": "Achievements import already completed" }`. Once a member's baseline has been finalised with `POST /members/{id}/import-achievements/submit`, every further import is refused, whatever the item type. The member then carries metadata `achievement-import` set to a timestamp in `GET /units/{u}/members` (for example 2020-09-11 for a Scout finalised years ago). The check runs **after** the schema passes, so it is a state check, not a permission check. The member's records (6: 3 milestone, 3 OAS) were identical before and after. Both members tested (a Scout and the leader) were already finalised; what happens for a member whose import is still open was not tested.
+- **Importer item schema, from that error:** each item is one of two variants. (1) A plain item `{ type, section, date_awarded }`, where the types `course_reflection`, `special_interest_area`, `outdoor_adventure_skill` and `milestone` also require a block of the same name; (2) a milestone variant that requires `milestone`. `additional_award` is an **unallowed `type` value**, so the baseline importer cannot create additional award records. Whatever wrote them is another route, still unknown.
+- **Types the importer offers (read from the client, 2026-11-22):** `intro_scouting`, `intro_section`, `milestone`, `special_interest_area`, `outdoor_adventure_skill`, `course_reflection`, `adventurous_journey`, `personal_reflection`, `peak_award`. Not `additional_award`.
 
 
 ### Logbook
@@ -808,9 +829,15 @@ Programming: events, proposals and calendar settings.
 - **Request body:** `title, description, justification, location`: strings; `organisers`: array of member ids; `challenge_area`: string; `start_datetime, end_datetime`: ISO date-times; `iana_timezone`: for example `Australia/Sydney`; `event_type`: `{ type, id }`: who it is for (group, unit, patrol or member); `attendance`: `{ leader_member_ids[], assistant_member_ids[], attendee_member_ids[], participant_member_ids[] }`; `schedule_items`: array; `achievement_pathway_oas_data, achievement_pathway_logbook_data`: objects, optional; `review`: `{ general_tags[], scout_method_elements[], scout_spices_elements[], general_rating?, growth_description?, scout_method_description? }`; `uploads, equipment_notes, additional_notes`: files and strings; `status`: `planned` or `concluded`; `invited_member_ids`: only for patrol project events
 - **Response:** **204**, empty body, for a concluded event and for a planned unit event. No event id comes back; to find the new event, re-read `GET /members/{id}/events` for that day and match the title.
 - **Exact body that worked (planned unit event):** keys `title, description, justification, organisers[], challenge_area, start_datetime, end_datetime, event_type { type: "unit", id }, attendance { leader_member_ids[], assistant_member_ids[], attendee_member_ids[], participant_member_ids[] }, schedule_items: [], achievement_pathway_oas_data { award_rule: "individual", verifier: { name, contact: "", type: "member" }, groups: [] }, achievement_pathway_logbook_data { distance_travelled: 0, distance_walkabout: 0, achievement_meta: { stream: "", branch: "" }, categories: [], details: { activity_time_length: "", activity_grade: "" }, title, verifier: { same shape } }, review { general_tags: [], scout_method_elements: [...], scout_spices_elements: [] }, uploads: [], equipment_notes: "", additional_notes: "", location, iana_timezone: "Australia/Sydney", status: "planned"`. Times are UTC with milliseconds, for example `2027-02-03T08:00:00.000+00:00`. The verifier is the signed-in leader's name.
-- **A body that failed:** one that left out the two `achievement_pathway_*` blocks and sent times without `.000`. Terrain's error responses carry **no CORS header**, so from a browser a rejected write shows as "Failed to fetch" / "No Access-Control-Allow-Origin" and hides the real status. If a write fails with a CORS error, suspect the body first.
+- **A body that failed:** one that left out the two `achievement_pathway_*` blocks and sent times without `.000`. The events host's rejection carried **no CORS header** (it is not known whether every error does; validation 400s from the achievements host and from `POST /events` were readable), so from a browser a rejected events write shows as "Failed to fetch" / "No Access-Control-Allow-Origin" and hides the real status. If a write fails with a CORS error, suspect the body first.
 - **Values seen:** `review.scout_method_elements` keys: `promise_and_law, learn_by_doing, patrol_system, symbolic_framework, community_involvement, personal_progression, youth_leading_adult_supporting, nature_and_outdoors`. Terrain's own site ticks five by default when planning: `patrol_system, youth_leading_adult_supporting, personal_progression, learn_by_doing, community_involvement`. `challenge_area` keys: `outdoors, community, personal_growth, creative` (`not_applicable` appears in proposals but was not sent on an event).
-- **Not tested:** concluded events, group, patrol or member-level events, and whether Terrain rejects an event with no scout method elements or no organiser.
+- **`POST /events` is the invite-only route (reported 2026-11-22, user-approved tests on a leader's own record; everything created was deleted).** With the usual body it returned a **readable 400** `{ errors: { invited_member_ids: ["required field"], unit_id: ["required field"] } }`. With `unit_id` and `invited_member_ids: [memberId]` added it returned **204**, even with `event_type: { type: "zzz" }` (`event_type` is **not validated** there), and again with `{ type: "member", id: memberId }`. The created event has `owner_type: "unit"`, `owner_id` the unit id, and as invitees only the listed members. It did **not** appear in `GET /members/{id}/events` for its date but **did** appear in `GET /members/{id}/organised-events` (`id, start_datetime, end_datetime, status, title, group_id`). To find an invite-only event after creating it, use `organised-events`, not the calendar read.
+- **After delete:** `DELETE /events/{id}` returned 204, then `GET /events/{id}` returned **404** `{ "message": "event <id> not found" }`.
+- **Far-future events:** another leader in the tested unit already keeps a planned event decades ahead as a placeholder for tracking badges that have been presented. Any such scheme is unrecorded in the API (the event has a description, no attendance and one invitee). Treat such events as other people's data.
+- **Group event tested (reported 2026-11-22, user-approved, on a leader's own record; all test data deleted and calendars restored):** `POST /groups/{groupId}/events` with the usual body, `event_type: { type: "group", id: groupId }`, `organisers: [memberId]`, `status: "planned"` returned **204**, empty body. `GET /events/{id}` then showed `owner_type: "group"`, `owner_id` the group id, and `invitees: [ { invitee_type: "group", invitee_id: groupId, invitee_name } ]`; `GET /events/{id}/invitees` returned 433 (all group members). The signed-in user was a leader with group role `group-leader` and unit roles `unit-member` and `unit-write` (the Scout unit also had `unit-council` and `unit-submission-write-on-behalf`).
+- **Group events and the calendar selection:** that event was **not** in `GET /members/{id}/events` for its day while the group's calendar had `selected: false` (for this leader the group and patrol calendars were off and the unit calendars on). After a `PUT` flipping the group to `selected: true` (204) the same read returned it (`invitee_type: "group"`); putting the original object back (204) left the calendars read identical. This confirms the calendar-selection rule for group events. `GET /members/{id}/organised-events` finds an event you organise **regardless of selection**.
+- **Comments on a group event:** POST 201, GET lists it, DELETE 204. `DELETE /events/{id}` 204, then `GET` 404.
+- **Not tested:** concluded events, patrol or member-level events, whether another leader can edit or delete someone else's comment, and whether Terrain rejects an event with no scout method elements or no organiser.
 - **What it does:** Adds the event to calendars. Concluded events record attendance, which appears to be where milestone credits (`event_log`) come from.
 - **Re-read with:** `GET /members/{memberId}/events?start_datetime=&end_datetime=`, `GET /events/{eventId}`
 - **Who can use it:** Not decoded; the client offers it from the Programming page.
@@ -849,6 +876,17 @@ Programming: events, proposals and calendar settings.
 - **What it does:** **Not tested:** a proposal is shown to the unit's council, so a test would be seen by other people. Adds a proposal to the unit's list for Unit Council to review.
 - **Re-read with:** `GET /units/{unitId}/proposals`
 - **Who can use it:** Offered to unit members; the client sends it to the signed-in user's unit.
+
+#### Comment on an event
+
+`GET events /events/{eventId}/comments` · `POST events /events/{eventId}/comments` · `DELETE events /events/{eventId}/comments/{commentId}` · tested and reverted (2026-11-22) · hard to undo
+
+- **Used for:** The comments drawer on an event.
+- **Request body:** `POST`: `{ member_id, text }`. `DELETE`: the client also sends `{ member_id, text }`.
+- **Tested (reported 2026-11-22, on a leader's own record; the comments were deleted):** `POST` returned **201** with an empty body. `GET` returns `{ results: [ { id, text, created_datetime, status: "active", member: { id, name, initials, section } } ] }`, **newest first**. `DELETE` returned **204** and the comment was gone from the list (a hard delete). Text lengths of 500, 1000, 2000, 5000, 10000, 20000 and 50000 characters were all accepted; no limit was hit.
+- **Response:** `GET` returns `{ results[] }`. `POST` expects **201** ("Comment posted"). `DELETE` expects **204** ("Comment deleted"). `GET /events/{eventId}/export-comments` is a download link for the comments as JSON.
+- **What it does:** Free text attached to an event, visible to others who can open the event. Times are shown in `Australia/Melbourne`.
+- **Who can use it:** Not decoded.
 
 #### Remove a proposal
 
@@ -1045,6 +1083,7 @@ All carry `template, version, answers, last_updated, latest_submission` on most 
 | One year | 168 events, 68 KB |
 | 2020 to 2030 | 1,333 events, 542 KB |
 | 2015 to 2035 | 1,334 events, 542 KB. **No range limit seen.** |
+| 2026 to 2126 (reported 2026-11-22) | 200 with events. A one-day window in 2126: 200 `{ results: [] }`. So far-future dates are accepted. |
 | One month | 18 events |
 | `end_datetime` missing | **400** `{ "errors": ["end_datetime required"] }` |
 | no params | rejected (opaque) |
@@ -1090,6 +1129,19 @@ Always present: `id, member_id, section, type, status, status_updated`. Everythi
 Milestone-only: `milestone_requirement_status`, `event_count` (participant, assistant, leader), `event_log[]` (184/200). A **skipped** milestone has `status: not_required` and `answers: { skipped_on, skipped_by, skip_notes, previous_status }`.
 
 `answers` value types: milestone strings and arrays; SIA strings and arrays (answer keys such as `project_name`, `special_interest_area_selection`, `main_activity`, `who_is_involved`, `step_1`..`step_3`, `attach_documentation[]`); AJ objects, strings, booleans and arrays; intro_section booleans (930) and strings (140); personal reflection strings and arrays; course reflection strings, arrays and objects. So `answers` is not a string-to-string map.
+
+## Additional awards (reported 2026-11-22, Scout unit of 39 youth, read-only)
+
+- `GET /units/{id}/achievements?type=additional_award`: 85 records, **all** `awarded` and **all** `imported`, each with only `imported: { date_awarded: yyyy-mm-dd }` (no `awarded_by`, no template). `achievement_meta` is just `{ additional_award_id }`. Ids seen: `camper_award_10` 20, `camper_award_25` 6, `camper_award_50` 1, `walkabout_10` 28, `walkabout_50` 14, `walkabout_100` 7, `walkabout_150` 1, `first_aid` 6, `ses` 2. Dates run from 2021 to 2026 (35 of them in 2026, in clusters on single days), so people are still writing these records.
+- **No submission of any kind exists for an additional award.** In the Scout unit's 979 finalised submissions there are none with `achievement.type = additional_award`. Counts by achievement type and submission type: OAS award 218 (208 awarded, 10 rejected) and review 421; milestone award 21 and review 40; SIA award 28, review 38, approval 46; intro_section award 30, review 58; intro_scouting award 7, review 19; course_reflection award 13, review 23; adventurous_journey award 2, review 3, approval 5; personal_reflection award 2, review 4; peak_award review 1 and no award. An `award` submission with outcome `awarded` is what the client treats as presented.
+- **`status: awarded` does not imply a presentation record.** Of the 55 awarded milestones in the Scout unit, 11 have an `award` submission, 5 have a review only, and 39 have no submission at all (14 of those 39 are imported).
+- **Terrain does not create the record when a threshold is passed.** Its Additional Awards page makes no achievements call; Camper and Walkabout totals come from `logbook-metrics`. All-time totals compared with `additional_award` records in the Scout unit: camper 10 nights 14 of 14, camper 25 nights 1 of 3, walkabout 10 km 20 of 21, walkabout 50 km 5 of 5. Someone has to write the record.
+- **The web client has no call that creates an `additional_award` record.** Read from its code (2026-11-22; nothing was called):
+  - The record-achievements page sends only these writes: `manage-oas-stage`, `milestone-import-award-stage`, `milestone-import-add-credits`, `import-achievements/introduction`, `create-achievement` (milestone), `skip-achievement` and `unskip-achievement`, plus the bulk SIA award.
+  - The Baseline Achievements importer (`POST /members/{id}/import-achievements`, then `…/submit`) offers nine achievement types: `intro_scouting`, `intro_section`, `milestone`, `special_interest_area`, `outdoor_adventure_skill`, `course_reflection`, `adventurous_journey`, `personal_reflection`, `peak_award`. **Additional awards are not among them.**
+  - The additional awards dialog on the unit page is display-only. It reads the member metrics `achievement_metrics.additional_awards[] { award_name, date_awarded }` and shows the date as dd/MM/yy. The additional award records in the unit's achievements read are therefore written by something other than this web client (another tool, or an admin or older route). The route is unknown.
+  - The web client's own list of award ids has 32 entries: the 31 in `specifications.json` plus `world_scout_environment_badge`. It marks five of them (`world_scout_environment_badge`, `scouts_of_the_world`, `ses`, `landcare`, `messengers_of_peace`) in a separate list whose purpose was not decoded.
+  - Not examined: the admin site (a separate host this account cannot use) and any route a non-web client uses.
 
 ## Award date: three sources
 
