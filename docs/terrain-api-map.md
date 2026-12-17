@@ -83,6 +83,7 @@ Auth is Cognito (`cognito-idp.ap-southeast-2.amazonaws.com`): `InitiateAuth` (pa
 | PUT | `/units/{unitId}/achievements/manage-oas-stage` | |
 | PUT | `/units/{unitId}/achievements/milestone-import-add-credits` and `/milestone-import-award-stage` | |
 | PUT | `/units/{unitId}/bulk-award-sia` | |
+| PUT | `/units/{unitId}/achievements?type=additional_award` | |
 | PUT | `/units/{unitId}/members/{id}/import-achievements/introduction` | |
 | POST | `/members/{id}/uploads` (file upload target) | not called |
 
